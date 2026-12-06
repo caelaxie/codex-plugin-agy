@@ -1,9 +1,7 @@
 // Resolve and invoke the Codex CLI (`codex exec`) for the Antigravity plugin.
 //
-// Everything here is host-agnostic: the plugin never depends on Claude Code or
-// Antigravity internals, it only shells out to the `codex` binary. That is what
-// lets the same runtime work whether the caller is `agy`, Claude Code, or a
-// plain terminal.
+// Everything here only shells out to the `codex` binary, so the runtime works
+// identically from `agy`, the Antigravity app/IDE, or a plain terminal.
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,8 +12,9 @@ import path from "node:path";
  * install locations. Returns the command string to spawn.
  */
 export function resolveCodexBin() {
-  if (process.env.CODEX_BIN && fs.existsSync(process.env.CODEX_BIN)) {
-    return process.env.CODEX_BIN;
+  const override = process.env.CODEX_BIN?.trim();
+  if (override) {
+    return override;
   }
   // Trust PATH first — spawn resolves it on every platform.
   const probe = spawnSync(process.platform === "win32" ? "where" : "which", ["codex"], {
@@ -73,8 +72,9 @@ export function codexAuthStatus() {
  * @param {string} o.cwd
  * @param {string|null} [o.prompt]           prompt / custom review instructions
  * @param {string|null} [o.model]
+ * @param {string|null} [o.effort]           model_reasoning_effort override
  * @param {"read-only"|"workspace-write"|"danger-full-access"} [o.sandbox]
- * @param {string|null} [o.outputFile]       exec: capture final message with -o
+ * @param {string|null} [o.outputFile]       capture final message with -o
  * @param {boolean} [o.resumeLast]           exec: resume most recent session
  * @param {string|null} [o.base]             review: base branch
  * @param {boolean} [o.uncommitted]          review: staged+unstaged+untracked
@@ -84,44 +84,55 @@ export function codexAuthStatus() {
 export function buildCodexArgs(o) {
   const args = ["exec"];
 
-  if (o.kind === "review") {
-    args.push("review");
-  } else if (o.resumeLast) {
-    args.push("resume", "--last");
+  // Shared `codex exec` options must precede subcommands (`review` / `resume`),
+  // because `codex exec resume` and `codex exec review` reject `-C` / `-s` after
+  // the subcommand name.
+  if (o.cwd) {
+    args.push("-C", o.cwd);
   }
-
+  args.push("-s", o.kind === "review" ? "read-only" : (o.sandbox ?? "read-only"));
   if (o.model) {
     args.push("-m", o.model);
   }
+  if (o.effort) {
+    args.push("-c", `model_reasoning_effort=${JSON.stringify(o.effort)}`);
+  }
+  if (o.skipGitCheck) {
+    args.push("--skip-git-repo-check");
+  }
 
-  if (o.kind === "exec") {
-    // `-C` is valid on `codex exec` but NOT on the `review` subcommand; the
-    // spawn cwd covers review's working directory either way.
-    args.push("-C", o.cwd);
-    args.push("-s", o.sandbox ?? "read-only");
+  if (o.kind === "review") {
+    args.push("review");
     if (o.outputFile) {
       args.push("-o", o.outputFile);
     }
-    if (o.skipGitCheck) {
-      args.push("--skip-git-repo-check");
-    }
-  } else {
-    // review subcommand
-    if (o.base) {
+    if (o.prompt && o.prompt.trim()) {
+      // `codex exec review` rejects combining [PROMPT] with `--base` or `--uncommitted`.
+      if (o.prompt.startsWith("-")) args.push("--");
+      args.push(o.prompt);
+    } else if (o.base) {
       args.push("--base", o.base);
     } else if (o.uncommitted !== false) {
       args.push("--uncommitted");
     }
+    return args;
   }
 
+  if (o.resumeLast) {
+    args.push("resume", "--last");
+  }
+  if (o.outputFile) {
+    args.push("-o", o.outputFile);
+  }
   if (o.prompt && o.prompt.trim()) {
+    if (o.prompt.startsWith("-")) args.push("--");
     args.push(o.prompt);
   }
   return args;
 }
 
 /**
- * Run codex synchronously, capturing stdout. Used for foreground reviews.
+ * Run codex synchronously, capturing stdout. Used for foreground runs.
  * @returns {{ code: number, stdout: string, stderr: string }}
  */
 export function runCodexSync(args, { cwd, timeoutMs } = {}) {
@@ -129,6 +140,7 @@ export function runCodexSync(args, { cwd, timeoutMs } = {}) {
   const result = spawnSync(bin, args, {
     cwd,
     encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 64 * 1024 * 1024,
     timeout: timeoutMs
   });
@@ -144,18 +156,33 @@ export function runCodexSync(args, { cwd, timeoutMs } = {}) {
  * Resolves when the process exits.
  * @returns {Promise<number>} exit code
  */
-export function runCodexToLog(args, { cwd, logPath }) {
+export function runCodexToLog(args, { cwd, logPath, onSpawn } = {}) {
   return new Promise((resolve) => {
     const bin = resolveCodexBin();
     const out = fs.openSync(logPath, "a");
+    let fdClosed = false;
+    const closeOut = () => {
+      if (!fdClosed) {
+        fdClosed = true;
+        fs.closeSync(out);
+      }
+    };
     const child = spawn(bin, args, { cwd, stdio: ["ignore", out, out] });
+    if (onSpawn) onSpawn(child);
+    let settled = false;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      closeOut();
+      resolve(code);
+    };
     child.on("error", (err) => {
+      closeOut();
       fs.appendFileSync(logPath, `\n[codex-runner] spawn error: ${err.message}\n`);
-      resolve(127);
+      finish(127);
     });
     child.on("close", (code) => {
-      fs.closeSync(out);
-      resolve(code ?? 1);
+      finish(code ?? 1);
     });
   });
 }

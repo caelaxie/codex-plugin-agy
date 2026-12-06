@@ -19,7 +19,14 @@ export function jobsRoot() {
   return path.join(base, "antigravity-plugin", "jobs");
 }
 
+function isSafeJobId(id) {
+  return typeof id === "string" && id.length > 0 && id !== "." && id !== ".." && !/[\\/]/.test(id);
+}
+
 function jobDir(id) {
+  if (!isSafeJobId(id)) {
+    throw new Error(`Invalid job ID: ${id}`);
+  }
   return path.join(jobsRoot(), id);
 }
 
@@ -62,6 +69,7 @@ export function paths(id) {
 }
 
 export function readMeta(id) {
+  if (!isSafeJobId(id)) return null;
   try {
     return JSON.parse(fs.readFileSync(paths(id).meta, "utf8"));
   } catch {
@@ -72,7 +80,9 @@ export function readMeta(id) {
 export function writeMeta(id, meta) {
   const p = paths(id).meta;
   meta.updatedAt = new Date().toISOString();
-  fs.writeFileSync(p, JSON.stringify(meta, null, 2));
+  const tmp = `${p}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(meta, null, 2));
+  fs.renameSync(tmp, p);
 }
 
 export function updateMeta(id, patch) {
@@ -107,14 +117,16 @@ export function listJobs({ cwd, all = false } = {}) {
 }
 
 /** If a job claims to be running but its PID is gone, mark it failed. */
-function reconcile(meta) {
+export function reconcile(meta) {
   if ((meta.status === "running" || meta.status === "starting") && meta.pid) {
     if (!pidAlive(meta.pid)) {
       meta.status = "failed";
       meta.phase = "process exited without reporting completion";
+      meta.finishedAt = meta.finishedAt || new Date().toISOString();
       writeMeta(meta.id, meta);
     }
   }
+  return meta;
 }
 
 export function pidAlive(pid) {

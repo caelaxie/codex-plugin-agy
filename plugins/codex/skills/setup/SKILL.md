@@ -1,14 +1,17 @@
 ---
-description: Check whether the local Codex CLI is installed and authenticated for use from Antigravity
-argument-hint: '[--json]'
-allowed-tools: Bash, AskUserQuestion
+name: setup
+description: Check whether the local Codex CLI is installed and authenticated for use from Antigravity. Use for /codex:setup or when checking Codex setup.
 ---
 
-Run:
+# Codex Setup Check
+
+Resolve [scripts/codex-runner.mjs](../../scripts/codex-runner.mjs) relative to this `SKILL.md` (or fall back to `.agents/plugins/codex/scripts/codex-runner.mjs` then `$HOME/.gemini/config/plugins/codex/scripts/codex-runner.mjs`) and run:
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-runner.mjs" setup $ARGUMENTS
+node "$RUNNER" setup [--json]
 ```
+
+Pass `--json` through if the user asked for JSON output.
 
 Present the setup output to the user as-is.
 
