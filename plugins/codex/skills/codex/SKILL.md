@@ -1,6 +1,7 @@
 ---
 name: codex
 description: Delegate coding, debugging, or investigation tasks to OpenAI Codex, or get a Codex code review, from inside Antigravity. Activate this skill whenever the user asks to "use Codex", "ask Codex", "review with Codex", "get a second opinion from Codex", "delegate this to Codex", or otherwise hand work to the OpenAI Codex CLI. The Antigravity agent shells out to the local `codex` CLI via a bundled Node runner.
+disable-slash-command: true
 ---
 
 # Use Codex from Antigravity
@@ -9,13 +10,14 @@ This skill lets the Antigravity (Gemini) agent hand work to **OpenAI Codex** by
 running a bundled Node runner in the terminal. Everything goes through one
 entrypoint that shells out to `codex exec`.
 
-**First, resolve the runner path once** (global install first, then workspace),
-and reuse it for every call this session:
+**First, resolve the runner path once** ([scripts/codex-runner.mjs](../../scripts/codex-runner.mjs) relative to this `SKILL.md`, or from the standard Antigravity plugin install directories), and reuse it for every call this session:
 
 ```bash
-RUNNER="$HOME/.gemini/config/plugins/codex/scripts/codex-runner.mjs"
-[ -f "$RUNNER" ] || RUNNER=".agents/plugins/codex/scripts/codex-runner.mjs"
+RUNNER=".agents/plugins/codex/scripts/codex-runner.mjs"
+[ -f "$RUNNER" ] || RUNNER=".agent/plugins/codex/scripts/codex-runner.mjs"
 [ -f "$RUNNER" ] || RUNNER="_agents/plugins/codex/scripts/codex-runner.mjs"
+[ -f "$RUNNER" ] || RUNNER="_agent/plugins/codex/scripts/codex-runner.mjs"
+[ -f "$RUNNER" ] || RUNNER="$HOME/.gemini/config/plugins/codex/scripts/codex-runner.mjs"
 node "$RUNNER" <command> [args…]
 ```
 
@@ -42,7 +44,7 @@ node "$RUNNER" <command> [args…]
 
 - **Code review** (read-only; never edits):
   ```bash
-  node "$RUNNER" review "--base main"
+  node "$RUNNER" review --base main
   ```
   Omit `--base …` to review uncommitted working-tree changes. Add `--background`
   for large diffs, then poll with `status` and fetch with `result`.

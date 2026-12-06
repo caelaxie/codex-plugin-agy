@@ -20,20 +20,48 @@ export function isGitRepo(cwd) {
   return git(["rev-parse", "--is-inside-work-tree"], cwd) === "true";
 }
 
+/** @param {string} ref @param {string} cwd */
+function refExists(ref, cwd) {
+  if (!ref || ref.startsWith("-")) return false;
+  return git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], cwd).length > 0;
+}
+
 /**
  * Summarise what would be reviewed so the caller can size the run.
  * @param {string} cwd
  * @param {{ base?: string|null, scope?: string }} options
- * @returns {{ empty: boolean, summary: string, base: string|null, scope: string }}
+ * @returns {{ empty: boolean, invalidRef?: boolean, summary: string, base: string|null, scope: string }}
  */
 export function describeReviewTarget(cwd, options = {}) {
   const scope = options.scope ?? "auto";
   const base = options.base ?? null;
 
   if (scope === "branch" || (scope === "auto" && base)) {
-    const ref = base ?? "main";
+    let ref = base;
+    if (!ref) {
+      ref = ["main", "master", "origin/main", "origin/master"].find((c) => refExists(c, cwd)) ?? "main";
+    }
+    if (!refExists(ref, cwd)) {
+      return {
+        empty: true,
+        invalidRef: true,
+        summary: `base ref \`${ref}\` not found`,
+        base: ref,
+        scope: "branch"
+      };
+    }
+    const namesResult = spawnSync("git", ["diff", "--name-only", `${ref}...HEAD`], { cwd, encoding: "utf8" });
+    if (namesResult.status !== 0) {
+      return {
+        empty: true,
+        invalidRef: true,
+        summary: (namesResult.stderr || `git diff ${ref}...HEAD failed`).trim(),
+        base: ref,
+        scope: "branch"
+      };
+    }
+    const names = (namesResult.stdout ?? "").trim();
     const stat = git(["diff", "--shortstat", `${ref}...HEAD`], cwd);
-    const names = git(["diff", "--name-only", `${ref}...HEAD`], cwd);
     return {
       empty: names.length === 0,
       summary: stat || "no committed differences from base",

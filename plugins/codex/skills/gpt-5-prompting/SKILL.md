@@ -1,6 +1,7 @@
 ---
 name: gpt-5-prompting
 description: Internal guidance for shaping a sharp prompt to forward to OpenAI Codex (GPT-5-class coding models) for a task, review, or diagnosis. Use only to tighten the forwarded prompt — never to do the work yourself.
+disable-slash-command: true
 ---
 
 # Shaping a Codex prompt

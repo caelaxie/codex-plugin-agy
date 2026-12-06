@@ -24,6 +24,7 @@ import {
   paths,
   pidAlive,
   readMeta,
+  reconcile,
   updateMeta
 } from "./lib/jobs.mjs";
 
@@ -44,39 +45,119 @@ const ADVERSARIAL_PREAMBLE = [
 // arg parsing
 // ---------------------------------------------------------------------------
 
-/** Split a raw arg string into tokens, respecting simple quoting. */
-function tokenize(raw) {
-  if (!raw) return [];
-  const out = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let m;
-  while ((m = re.exec(raw)) !== null) {
-    out.push(m[1] ?? m[2] ?? m[3]);
+function stripQuotes(token) {
+  if (
+    (token.startsWith('"') && token.endsWith('"') && token.length >= 2) ||
+    (token.startsWith("'") && token.endsWith("'") && token.length >= 2)
+  ) {
+    return token.slice(1, -1);
   }
+  return token;
+}
+
+/**
+ * When a caller passes flags + text in a single quoted argument (e.g. `"--base main"`),
+ * peel only leading known `--flag` tokens so normal prompts containing `--write`,
+ * quotes, or newlines are never corrupted.
+ */
+function unpackLeadingFlags(raw, valueFlags, boolFlags) {
+  const known = new Set([...valueFlags, ...(boolFlags ?? [])]);
+  const out = [];
+  let s = raw;
+  while (true) {
+    const trimmed = s.trimStart();
+    if (!trimmed.startsWith("--")) break;
+    if (trimmed === "--" || /^--\s/.test(trimmed)) {
+      out.push("--");
+      s = trimmed.slice(2).replace(/^\s+/, "");
+      break;
+    }
+    const m = /^--([a-z0-9-]+)(?:=("[^"]*"|'[^']*'|\S*)|(?=\s|$))/.exec(trimmed);
+    if (!m || !known.has(m[1])) break;
+    const name = m[1];
+    if (m[2] !== undefined) {
+      out.push(`--${name}=${stripQuotes(m[2])}`);
+      s = trimmed.slice(m[0].length);
+    } else if (valueFlags.includes(name)) {
+      out.push(`--${name}`);
+      const afterFlag = trimmed.slice(m[0].length).replace(/^\s+/, "");
+      s = afterFlag;
+      if (!afterFlag) break;
+      const vm = /^("[^"]*"|'[^']*'|\S+)/.exec(afterFlag);
+      if (vm) {
+        const val = stripQuotes(vm[1]);
+        if (!(val.startsWith("--") && known.has(val.slice(2).split("=")[0]))) {
+          out.push(val);
+          s = afterFlag.slice(vm[0].length);
+        }
+      }
+    } else {
+      out.push(`--${name}`);
+      s = trimmed.slice(m[0].length);
+    }
+  }
+  if (out.length === 0) return [raw];
+  const remainder = s.replace(/^\s+/, "");
+  if (remainder.length > 0) out.push(remainder);
   return out;
 }
 
 /**
- * Pull known flags out of a token list, returning { flags, rest }.
+ * Pull known flags out of a token list, returning { flags, rest, missingValue }.
  * `rest` keeps positional/free text (e.g. review focus, task prompt).
  */
-function parseFlags(tokens, valueFlags = []) {
+function parseFlags(rawTokens, valueFlags = [], boolFlags = []) {
+  const tokens =
+    rawTokens.length === 1 ? unpackLeadingFlags(rawTokens[0], valueFlags, boolFlags) : rawTokens;
+  const known = new Set([...valueFlags, ...boolFlags]);
   const flags = {};
   const rest = [];
+  let missingValue = null;
+  let afterSeparator = false;
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
+    if (afterSeparator) {
+      rest.push(t);
+      continue;
+    }
+    if (t === "--") {
+      afterSeparator = true;
+      continue;
+    }
     if (t.startsWith("--")) {
-      const name = t.slice(2);
+      const eq = t.indexOf("=");
+      const name = eq === -1 ? t.slice(2) : t.slice(2, eq);
       if (valueFlags.includes(name)) {
-        flags[name] = tokens[++i] ?? "";
-      } else {
+        if (eq !== -1) {
+          const val = t.slice(eq + 1);
+          if (!val) {
+            missingValue = missingValue ?? name;
+          } else {
+            flags[name] = val;
+          }
+        } else {
+          const next = tokens[i + 1];
+          if (
+            next === undefined ||
+            next === "" ||
+            next === "--" ||
+            (next.startsWith("--") && known.has(next.slice(2).split("=")[0]))
+          ) {
+            missingValue = missingValue ?? name;
+          } else {
+            flags[name] = tokens[++i];
+          }
+        }
+      } else if (eq === -1 && boolFlags.includes(name)) {
         flags[name] = true;
+      } else {
+        rest.push(t);
       }
     } else {
       rest.push(t);
     }
   }
-  return { flags, rest };
+  return { flags, rest, missingValue };
 }
 
 // ---------------------------------------------------------------------------
@@ -84,7 +165,7 @@ function parseFlags(tokens, valueFlags = []) {
 // ---------------------------------------------------------------------------
 
 function cmdSetup(tokens) {
-  const { flags } = parseFlags(tokens);
+  const { flags } = parseFlags(tokens, [], ["json"]);
   const version = codexVersion();
   const report = { tool: "codex", available: version.available, version: version.version };
 
@@ -127,10 +208,22 @@ function cmdSetup(tokens) {
 // ---------------------------------------------------------------------------
 
 function cmdReview(kind, tokens) {
-  const { flags, rest } = parseFlags(tokens, ["base", "scope", "model"]);
+  const { flags, rest, missingValue } = parseFlags(
+    tokens,
+    ["base", "scope", "model", "effort"],
+    ["background", "wait"]
+  );
+  if (missingValue) {
+    process.stdout.write(`Missing value for --${missingValue}.\n`);
+    return 1;
+  }
   const focus = rest.join(" ").trim();
   const background = Boolean(flags.background);
   const scope = flags.scope || "auto";
+  if (!["auto", "working-tree", "branch"].includes(scope)) {
+    process.stdout.write(`Invalid --scope \`${scope}\`. Expected auto, working-tree, or branch.\n`);
+    return 1;
+  }
   const base = flags.base || null;
 
   if (!isGitRepo(CWD)) {
@@ -139,35 +232,47 @@ function cmdReview(kind, tokens) {
   }
 
   const target = describeReviewTarget(CWD, { base, scope });
+  if (target.invalidRef) {
+    process.stdout.write(`Cannot review: ${target.summary}.\n`);
+    return 1;
+  }
   if (target.empty) {
     process.stdout.write(`No changes to review (${target.scope}: ${target.summary}).\n`);
     return 0;
   }
 
-  // adversarial-review folds its framing + any focus text into a custom prompt.
+  // `codex exec review` forbids combining [PROMPT] with `--base` or `--uncommitted`,
+  // so custom-prompt reviews (adversarial-review, or review with focus text) include
+  // the target scope in the prompt itself.
+  const targetDirective =
+    target.scope === "branch"
+      ? `Review the committed changes against base branch \`${target.base}\` (inspect \`git diff ${target.base}...HEAD\` and commits in \`${target.base}..HEAD\`). Do not modify any files.`
+      : "Review the uncommitted working-tree changes (staged, unstaged, and untracked files — inspect `git status`, `git diff`, and `git diff --cached`). Do not modify any files.";
+
   let prompt = null;
   if (kind === "adversarial-review") {
-    prompt = ADVERSARIAL_PREAMBLE + (focus ? `Extra focus from the user: ${focus}\n` : "");
+    prompt = `${ADVERSARIAL_PREAMBLE}${targetDirective}\n${focus ? `Extra focus from the user: ${focus}\n` : ""}`;
   } else if (focus) {
-    prompt = focus; // plain review normally has none, but pass through if given
+    prompt = `${targetDirective}\n\nFocus: ${focus}\n`;
   }
 
-  const args = buildCodexArgs({
+  const argOpts = {
     kind: "review",
     cwd: CWD,
     prompt,
     model: flags.model || null,
+    effort: flags.effort || null,
     base: target.scope === "branch" ? target.base : null,
     uncommitted: target.scope !== "branch"
-  });
+  };
 
   if (background) {
-    return launchBackground({ kind, args, summary: `${kind} (${target.scope})`, captureStdout: true });
+    return launchBackground({ kind, argOpts, summary: `${kind} (${target.scope})` });
   }
 
   const label = kind === "adversarial-review" ? "adversarial review" : "review";
   process.stderr.write(`Running Codex ${label} on ${target.scope} changes (${target.summary})…\n`);
-  const res = runCodexSync(args, { cwd: CWD, timeoutMs: 55 * 60 * 1000 });
+  const res = runCodexSync(buildCodexArgs(argOpts), { cwd: CWD, timeoutMs: 55 * 60 * 1000 });
   if (res.stdout) process.stdout.write(res.stdout);
   if (res.code !== 0 && res.stderr) {
     process.stdout.write(`\n[codex exited ${res.code}]\n${res.stderr}\n`);
@@ -180,35 +285,42 @@ function cmdReview(kind, tokens) {
 // ---------------------------------------------------------------------------
 
 function cmdTask(tokens) {
-  const { flags, rest } = parseFlags(tokens, ["model", "effort", "sandbox"]);
+  const { flags, rest, missingValue } = parseFlags(
+    tokens,
+    ["model", "effort", "sandbox"],
+    ["background", "wait", "write", "resume-last", "resume", "fresh"]
+  );
+  if (missingValue) {
+    process.stdout.write(`Missing value for --${missingValue}.\n`);
+    return 1;
+  }
   const prompt = rest.join(" ").trim();
   if (!prompt) {
-    process.stdout.write("No task text provided. Usage: task [--background] [--write] [--resume-last] <what codex should do>\n");
+    process.stdout.write("No task text provided. Usage: task [--background] [--write] [--resume|--resume-last] <what codex should do>\n");
     return 1;
   }
   const background = Boolean(flags.background);
   const write = Boolean(flags.write);
   const sandbox = flags.sandbox || (write ? "workspace-write" : "read-only");
-  const resumeLast = Boolean(flags["resume-last"]);
+  const resumeLast = !flags.fresh && Boolean(flags["resume-last"] || flags.resume);
 
-  const args = buildCodexArgs({
+  const argOpts = {
     kind: "exec",
     cwd: CWD,
     prompt,
     model: flags.model || null,
+    effort: flags.effort || null,
     sandbox,
     resumeLast,
     skipGitCheck: !isGitRepo(CWD)
-  });
+  };
 
   if (background) {
-    return launchBackground({ kind: "task", args, summary: shorten(prompt), captureStdout: false, usesOutputFile: true });
+    return launchBackground({ kind: "task", argOpts, summary: shorten(prompt) });
   }
 
-  // Foreground: capture the final message to a temp file for a clean result,
-  // but also stream nothing extra — print codex's own stdout.
   process.stderr.write(`Delegating to Codex (${sandbox}${resumeLast ? ", resume" : ""})…\n`);
-  const res = runCodexSync(args, { cwd: CWD, timeoutMs: 55 * 60 * 1000 });
+  const res = runCodexSync(buildCodexArgs(argOpts), { cwd: CWD, timeoutMs: 55 * 60 * 1000 });
   if (res.stdout) process.stdout.write(res.stdout);
   if (res.code !== 0 && res.stderr) {
     process.stdout.write(`\n[codex exited ${res.code}]\n${res.stderr}\n`);
@@ -220,19 +332,19 @@ function cmdTask(tokens) {
 // background job lifecycle
 // ---------------------------------------------------------------------------
 
-function launchBackground({ kind, args, summary, usesOutputFile = false }) {
+function launchBackground({ kind, argOpts, summary }) {
   const id = newJobId(kind);
   const p = paths(id);
-  createJob({ id, kind, cwd: CWD, summary, args });
-
-  // For tasks we let codex write its final message to output.txt directly.
-  const finalArgs = usesOutputFile ? [...args, "-o", p.output] : args;
-  updateMeta(id, { args: finalArgs });
+  const finalArgs = buildCodexArgs({ ...argOpts, outputFile: p.output });
+  createJob({ id, kind, cwd: CWD, summary, args: finalArgs });
 
   const child = spawn(process.execPath, [__filename, "__run-job", id], {
     detached: true,
     stdio: "ignore"
   });
+  if (child.pid) {
+    updateMeta(id, { pid: child.pid });
+  }
   child.unref();
 
   process.stdout.write(
@@ -251,12 +363,45 @@ function launchBackground({ kind, args, summary, usesOutputFile = false }) {
 async function runJob(id) {
   const meta = readMeta(id);
   if (!meta) process.exit(1);
+  if (meta.status === "cancelled") process.exit(0);
   const p = paths(id);
   updateMeta(id, { status: "running", phase: "codex working", pid: process.pid });
 
-  const code = await runCodexToLog(meta.args, { cwd: meta.cwd, logPath: p.log });
+  let childProc = null;
+  let cancelled = false;
+  const onSignal = () => {
+    cancelled = true;
+    if (childProc && !childProc.killed) {
+      try {
+        childProc.kill("SIGTERM");
+      } catch {
+        /* already gone */
+      }
+    }
+  };
+  process.on("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
 
-  // Capture a result payload. Tasks use codex's -o output file; reviews use the log.
+  const code = await runCodexToLog(meta.args, {
+    cwd: meta.cwd,
+    logPath: p.log,
+    onSpawn: (child) => {
+      childProc = child;
+      if (cancelled) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          /* already gone */
+        }
+      }
+    }
+  });
+
+  if (cancelled || readMeta(id)?.status === "cancelled") {
+    process.exit(0);
+  }
+
+  // Capture a result payload. Codex writes its final message via `-o`; fall back to the log.
   let output = "";
   if (fs.existsSync(p.output) && fs.statSync(p.output).size > 0) {
     output = fs.readFileSync(p.output, "utf8");
@@ -279,7 +424,7 @@ async function runJob(id) {
 // ---------------------------------------------------------------------------
 
 function cmdStatus(tokens) {
-  const { flags, rest } = parseFlags(tokens, ["timeout-ms"]);
+  const { flags, rest } = parseFlags(tokens, [], ["all"]);
   const id = rest[0];
 
   if (id) {
@@ -288,6 +433,7 @@ function cmdStatus(tokens) {
       process.stdout.write(`No Codex job found with ID \`${id}\`.\n`);
       return 1;
     }
+    reconcile(meta);
     const lines = [
       `# Codex job ${id}`,
       ``,
@@ -309,9 +455,10 @@ function cmdStatus(tokens) {
     process.stdout.write("No Codex jobs recorded for this repository yet.\n");
     return 0;
   }
+  const cell = (v) => String(v ?? "").replace(/\|/g, "\\|");
   const rows = jobs
     .slice(0, 20)
-    .map((j) => `| ${j.id} | ${j.kind} | ${j.status} | ${j.phase} | ${elapsed(j)} | ${j.summary ?? ""} |`)
+    .map((j) => `| ${cell(j.id)} | ${cell(j.kind)} | ${cell(j.status)} | ${cell(j.phase)} | ${cell(elapsed(j))} | ${cell(j.summary)} |`)
     .join("\n");
   process.stdout.write(
     `| Job ID | Kind | Status | Phase | Elapsed | Summary |\n|---|---|---|---|---|---|\n${rows}\n`
@@ -335,12 +482,20 @@ function cmdResult(tokens) {
     process.stdout.write(`No Codex job found with ID \`${id}\`.\n`);
     return 1;
   }
+  reconcile(meta);
   if (meta.status === "running" || meta.status === "starting") {
     process.stdout.write(`Job \`${id}\` is still ${meta.status}. Check \`/codex:status ${id}\`.\n`);
     return 0;
   }
   const p = paths(id);
-  const body = fs.existsSync(p.output) ? fs.readFileSync(p.output, "utf8") : "(no output captured)";
+  let body = "";
+  if (fs.existsSync(p.output) && fs.statSync(p.output).size > 0) {
+    body = fs.readFileSync(p.output, "utf8");
+  } else if (fs.existsSync(p.log) && fs.statSync(p.log).size > 0) {
+    body = fs.readFileSync(p.log, "utf8");
+  } else {
+    body = "(no output captured)";
+  }
   process.stdout.write(`# Codex ${meta.kind} result — ${id} (${meta.status})\n\n${body}\n`);
   return meta.status === "completed" ? 0 : 1;
 }
@@ -360,6 +515,11 @@ function cmdCancel(tokens) {
   if (!meta) {
     process.stdout.write(`No Codex job found with ID \`${id}\`.\n`);
     return 1;
+  }
+  reconcile(meta);
+  if (meta.status !== "running" && meta.status !== "starting") {
+    process.stdout.write(`Job \`${id}\` is already ${meta.status}.\n`);
+    return 0;
   }
   if (meta.pid && pidAlive(meta.pid)) {
     try {
@@ -383,8 +543,7 @@ function shorten(text, limit = 72) {
 }
 
 async function main() {
-  const [command, ...rest] = process.argv.slice(2);
-  const tokens = rest.length === 1 ? tokenize(rest[0]) : rest;
+  const [command, ...tokens] = process.argv.slice(2);
 
   switch (command) {
     case "setup":
