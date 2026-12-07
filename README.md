@@ -52,8 +52,8 @@ Background jobs are tracked on disk under `${CODEX_HOME:-~/.codex}/antigravity-p
 First get the bundle:
 
 ```bash
-git clone https://github.com/vacuityv/codex-plugin-antigravity.git
-cd codex-plugin-antigravity
+git clone https://github.com/caelaxie/codex-plugin-agy.git
+cd codex-plugin-agy
 ```
 
 Then install it into whichever Antigravity surface you use.
@@ -68,7 +68,7 @@ agy plugin list          # should show "codex" with skills and agents
 You can also install directly from GitHub without cloning first:
 
 ```bash
-agy plugin install https://github.com/vacuityv/codex-plugin-antigravity/tree/main/plugins/codex
+agy plugin install https://github.com/caelaxie/codex-plugin-agy/tree/main/plugins/codex
 ```
 
 To validate before installing: `agy plugin validate ./plugins/codex --strict`.
