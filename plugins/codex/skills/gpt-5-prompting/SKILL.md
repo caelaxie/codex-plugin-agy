@@ -22,6 +22,12 @@ forwarding — do not investigate the repo or draft the solution yourself.
   command that reproduces it, verbatim. Do not paraphrase stack traces.
 - **Set the mode.** If the caller wants edits applied, that maps to `--write`;
   if they want analysis only, keep it read-only and say "diagnose, do not edit".
+- **Require non-interactive completion.** Because `codex exec` runs with stdin
+  closed and cannot ask follow-up questions, instruct Codex on `--write` or
+  multi-step tasks to work end-to-end until the named verification checks pass,
+  make and document reasonable assumptions rather than pausing to ask
+  clarifying or "shall I continue?" questions, and stop early only if genuinely
+  blocked by missing credentials/access or an irreversible choice.
 
 ## Keep out
 
