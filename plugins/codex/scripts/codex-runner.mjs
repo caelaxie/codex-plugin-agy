@@ -37,7 +37,16 @@ const ADVERSARIAL_PREAMBLE = [
   "Interrogate: Is this the right design? What assumptions does it depend on, and which are unstated or fragile?",
   "Where could it fail under real-world conditions (auth, data loss, rollback, races, reliability, scale)?",
   "Would a simpler or safer alternative have been better? Name the tradeoff.",
-  "Cite specific files/lines. End with a one-paragraph verdict on whether the direction is sound.",
+  "Ground every objection in concrete failure scenarios tied to the actual diff and codebase rather than generic checklist nitpicks.",
+  "Distinguish blocking design flaws from acceptable tradeoffs or risks. If the approach is sound and no material design flaws exist, say so directly instead of manufacturing objections.",
+  "Cite specific `file:line` references, and end with a clear verdict on whether the direction is sound.",
+  ""
+].join("\n");
+
+const FOCUSED_REVIEW_RUBRIC = [
+  "Prioritize real bugs, regressions, edge cases, and risks in the requested focus area.",
+  "Cite specific `file:line` references and concrete failure impact for each finding.",
+  "Skip style nitpicks unless specifically requested, and state explicitly if no material issues are found.",
   ""
 ].join("\n");
 
@@ -247,13 +256,13 @@ function cmdReview(kind, tokens) {
   const targetDirective =
     target.scope === "branch"
       ? `Review the committed changes against base branch \`${target.base}\` (inspect \`git diff ${target.base}...HEAD\` and commits in \`${target.base}..HEAD\`). Do not modify any files.`
-      : "Review the uncommitted working-tree changes (staged, unstaged, and untracked files — inspect `git status`, `git diff`, and `git diff --cached`). Do not modify any files.";
+      : "Review the uncommitted working-tree changes (staged, unstaged, and untracked files — inspect `git status`, `git diff`, and `git diff --cached`, and read any untracked files listed by `git status`). Do not modify any files.";
 
   let prompt = null;
   if (kind === "adversarial-review") {
     prompt = `${ADVERSARIAL_PREAMBLE}${targetDirective}\n${focus ? `Extra focus from the user: ${focus}\n` : ""}`;
   } else if (focus) {
-    prompt = `${targetDirective}\n\nFocus: ${focus}\n`;
+    prompt = `${targetDirective}\n\n${FOCUSED_REVIEW_RUBRIC}Focus: ${focus}\n`;
   }
 
   const argOpts = {
